@@ -94,6 +94,14 @@ def _rate_limit_wait_remaining(endpoint: str) -> float:
     return max((deadline - datetime.now(timezone.utc)).total_seconds(), 0.0)
 
 
+def rate_limit_cooldown_remaining() -> float:
+    """Return seconds until every endpoint's shared cooldown has run out, or 0."""
+    return max(
+        (_rate_limit_wait_remaining(endpoint) for endpoint in _rate_limited_until),
+        default=0.0,
+    )
+
+
 def _record_rate_limited(endpoint: str, backoff_seconds: float) -> None:
     """Record a fresh 429's Retry-After as endpoint's shared cooldown."""
     _rate_limited_until[endpoint] = datetime.now(timezone.utc) + timedelta(
@@ -496,7 +504,10 @@ class LKSystemsManager:
             return await self.handle_client_error(endpoint, headers, error)
 
     async def get_cubic_secure_measurement(
-        self, cubic_identity: str, force_update=False
+        self,
+        cubic_identity: str,
+        force_update=False,
+        max_wait: float | None = None,
     ):
         """Fetch Cubic secure measurement"""
         if force_update:
@@ -504,7 +515,7 @@ class LKSystemsManager:
             endpoint = f"service/cubic/secure/{cubic_identity}/measurement/1"
         else:
             endpoint = f"service/cubic/secure/{cubic_identity}/measurement/0"
-        success, res = await self._get(endpoint)
+        success, res = await self._get(endpoint, max_wait=max_wait)
         if success:
             self._cubic_secure_measurement = res
             return True
@@ -1121,7 +1132,10 @@ class LKSystemsManager:
         return getattr(self, "_device_titles", {})
 
     async def get_cubic_secure_configuration(
-        self, cubic_identity: str, force_update=False
+        self,
+        cubic_identity: str,
+        force_update=False,
+        max_wait: float | None = None,
     ):
         """Fetch Cubic secure configuration"""
         if force_update:
@@ -1130,7 +1144,7 @@ class LKSystemsManager:
         else:
             endpoint = f"service/cubic/secure/{cubic_identity}/configuration/0"
 
-        success, data = await self._get(endpoint)
+        success, data = await self._get(endpoint, max_wait=max_wait)
         if success:
             self._cubic_secure_configuration = data
             return True
