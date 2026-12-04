@@ -460,6 +460,7 @@ class TestCubicFetchFailureFallback:
         assert "last_measurement" in cubic_device
         assert "configuration" in cubic_device
         assert cubic_device["configuration"] is None
+        await coordinator.async_shutdown()  # cancel the deferred refresh this scheduled
 
     async def test_configuration_fetch_failure_falls_back_to_previous_data(
         self, hass, fake_manager

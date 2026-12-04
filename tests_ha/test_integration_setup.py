@@ -10,15 +10,22 @@ slugified entity_ids, so these don't depend on HA's naming/slugify rules.
 
 from __future__ import annotations
 
+import asyncio
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
-from homeassistant.config_entries import SOURCE_REAUTH
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.helpers import device_registry as dr
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.lksystems.config_flow import ConfigFlow
 from custom_components.lksystems.const import (
+    DEFERRED_CUBIC_SECURE_REFRESH_MIN_DELAY_SECONDS,
     DOMAIN,
     MINOR_VERSION_BEFORE_AVAILABILITY_FIX,
 )
@@ -34,8 +41,37 @@ from .conftest import (
     THERMOSTAT_MAC,
     entity_id as _entity_id,
     get_issue,
+    patch_coordinator_manager,
     setup_entry as _setup_entry,
 )
+
+# LK's real cooldowns run up to about two minutes; anything that actually
+# waits one out blows SETUP_TIMEOUT_SECONDS.
+LONG_RATE_LIMIT_SECONDS = 3600
+SETUP_TIMEOUT_SECONDS = 5
+SHORT_SETUP_BUDGET_SECONDS = 0.05
+
+
+def _short_setup_budget():
+    return patch(
+        "custom_components.lksystems.SETUP_CUBIC_SECURE_MAX_WAIT_SECONDS",
+        SHORT_SETUP_BUDGET_SECONDS,
+    )
+
+
+async def _setup_entry_while_cubic_secure_is_rate_limited(hass, fake_manager):
+    fake_manager.cubic_secure_rate_limit_seconds = LONG_RATE_LIMIT_SECONDS
+    with _short_setup_budget():
+        async with asyncio.timeout(SETUP_TIMEOUT_SECONDS):
+            entry = await _setup_entry(hass, fake_manager)
+    fake_manager.cubic_secure_rate_limit_seconds = 0
+    return entry
+
+
+async def _advance_time(hass, fake_manager, seconds: float) -> None:
+    with patch_coordinator_manager(fake_manager):
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+        await hass.async_block_till_done()
 
 
 async def test_thermostat_entity_reflects_client_data(hass, fake_manager):
@@ -126,6 +162,71 @@ async def test_cubic_sensors_survive_a_configuration_fetch_failure(
 
     valve_id = _entity_id(hass, "sensor", f"LkUid_valveState_{CUBIC_IDENTITY}")
     assert hass.states.get(valve_id) is not None
+
+
+async def test_setup_does_not_wait_out_a_rate_limited_cubic_secure_fetch(
+    hass, fake_manager
+):
+    """LK's rate limit on the Cubic Secure endpoints can run for minutes,
+    and setup used to wait it out, leaving the entry stuck in
+    setup_in_progress with no entities at all until it passed."""
+    entry = await _setup_entry_while_cubic_secure_is_rate_limited(
+        hass, fake_manager
+    )
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert fake_manager.cubic_secure_max_waits[0] == SHORT_SETUP_BUDGET_SECONDS
+    valve_id = _entity_id(hass, "sensor", f"LkUid_valveState_{CUBIC_IDENTITY}")
+    assert hass.states.get(valve_id) is not None
+
+
+async def test_cubic_secure_data_skipped_during_setup_is_fetched_once_the_rate_limit_has_passed(
+    hass, fake_manager
+):
+    await _setup_entry_while_cubic_secure_is_rate_limited(hass, fake_manager)
+    volume_id = _entity_id(hass, "sensor", f"LkUid_volumeTotal_{CUBIC_IDENTITY}")
+    assert hass.states.get(volume_id).state != "45000"
+
+    await _advance_time(
+        hass, fake_manager, DEFERRED_CUBIC_SECURE_REFRESH_MIN_DELAY_SECONDS + 1
+    )
+
+    assert hass.states.get(volume_id).state == "45000"
+    assert fake_manager.cubic_secure_max_waits[-1] is None
+
+
+async def test_deferred_cubic_secure_fetch_waits_for_the_remaining_cooldown(
+    hass, fake_manager
+):
+    remaining_cooldown = DEFERRED_CUBIC_SECURE_REFRESH_MIN_DELAY_SECONDS + 60
+    with patch(
+        "custom_components.lksystems.rate_limit_cooldown_remaining",
+        return_value=remaining_cooldown,
+    ):
+        await _setup_entry_while_cubic_secure_is_rate_limited(hass, fake_manager)
+    volume_id = _entity_id(hass, "sensor", f"LkUid_volumeTotal_{CUBIC_IDENTITY}")
+
+    await _advance_time(
+        hass, fake_manager, DEFERRED_CUBIC_SECURE_REFRESH_MIN_DELAY_SECONDS + 1
+    )
+    assert hass.states.get(volume_id).state != "45000"
+
+    await _advance_time(hass, fake_manager, remaining_cooldown + 1)
+    assert hass.states.get(volume_id).state == "45000"
+
+
+async def test_setup_fetches_cubic_secure_data_only_once(hass, fake_manager):
+    """Every extra fetch during setup is one more chance to run into LK's
+    rate limit and stall it, and the first refresh already has everything
+    the entities need."""
+    await _setup_entry(hass, fake_manager)
+
+    measurement_fetches = [
+        call
+        for call in fake_manager.calls
+        if call[0] == "get_cubic_secure_measurement" and not call[2]
+    ]
+    assert len(measurement_fetches) == 1
 
 
 async def test_two_cubic_secure_devices_get_independent_entities(

@@ -22,7 +22,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.event import async_track_point_in_time
+from homeassistant.helpers.event import async_call_later, async_track_point_in_time
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
@@ -40,6 +40,7 @@ from .const import (
     CUBIC_SECURE_VALVE_STATE_CLOSED,
     CUBIC_SECURE_VALVE_STATE_OPEN,
     DEFAULT_UPDATE_INTERVAL,
+    DEFERRED_CUBIC_SECURE_REFRESH_MIN_DELAY_SECONDS,
     DOMAIN,
     LEAK_DETECTION_EXPIRY_MAX_RETRY_SECONDS,
     LEAK_DETECTION_EXPIRY_RETRY_INTERVAL_SECONDS,
@@ -49,6 +50,7 @@ from .const import (
     PRESSURE_TEST_RESULT_INITIAL_DELAY_SECONDS,
     PRESSURE_TEST_RESULT_MAX_RETRY_SECONDS,
     PRESSURE_TEST_RESULT_RETRY_INTERVAL_SECONDS,
+    SETUP_CUBIC_SECURE_MAX_WAIT_SECONDS,
     VALVE_ACTION_MAX_RETRY_SECONDS,
     VALVE_ACTION_RETRY_INTERVAL_SECONDS,
 )
@@ -59,6 +61,7 @@ from .pylksystems import (
     LKThresholds,
     LKPressureThresholds,
     iter_realestate_machines,
+    rate_limit_cooldown_remaining,
 )
 from .config_flow import ConfigFlow
 from .redact import mask_username
@@ -449,6 +452,15 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
         # way a plain async_request_refresh() call arriving mid-update
         # already behaves.
         self._force_bypass_device_ids: set[str] = set()
+
+        # Whether the first refresh - the one config entry setup waits on -
+        # has completed; see _cubic_secure_max_wait().
+        self._first_refresh_done = False
+        # Whether that first refresh couldn't fetch some Cubic Secure data,
+        # so it needs fetching again once setup is done - plus the cancel
+        # handle for that pending refresh, if any.
+        self._cubic_secure_fetch_deferred = False
+        self._deferred_cubic_secure_refresh_unsub: CALLBACK_TYPE | None = None
 
         # Initialize coordinator with update interval
         super().__init__(
@@ -1038,7 +1050,8 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
         """Cancel any scheduled call, and ignore new runs.
 
         Also cancels every pending leak-detection expiry check,
-        valve-state confirmation, and pressure-test-result check -
+        valve-state confirmation, pressure-test-result check, and the
+        deferred Cubic Secure refresh after setup -
         they'd otherwise fire against a torn-down coordinator after
         unload.
         """
@@ -1051,6 +1064,9 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
             self._cancel_pressure_test_result_check(device_identity)
         for write_coordinator in self._threshold_write_coordinators.values():
             write_coordinator.async_shutdown()
+        if self._deferred_cubic_secure_refresh_unsub is not None:
+            self._deferred_cubic_secure_refresh_unsub()
+            self._deferred_cubic_secure_refresh_unsub = None
 
     def get_threshold_write_coordinator(
         self, device_identity: str
@@ -1283,7 +1299,49 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
                 self._ensure_pressure_test_result_check_scheduled(
                     device_identity, device.get("configuration")
                 )
+            if not self._first_refresh_done:
+                self._first_refresh_done = True
+                if self._cubic_secure_fetch_deferred:
+                    self._schedule_deferred_cubic_secure_refresh()
             return resp
+
+    def _cubic_secure_max_wait(self) -> float | None:
+        """How long a Cubic Secure request may wait out LK's rate limit.
+
+        Bounded only during the first refresh, which config entry setup
+        waits on (see SETUP_CUBIC_SECURE_MAX_WAIT_SECONDS); unbounded after.
+        """
+        if self._first_refresh_done:
+            return None
+        return SETUP_CUBIC_SECURE_MAX_WAIT_SECONDS
+
+    def _defer_cubic_secure_fetch_past_setup(self) -> None:
+        """Mark a Cubic Secure fetch the first refresh couldn't complete -
+        rate limited past its budget or failed outright - so it's retried by
+        _schedule_deferred_cubic_secure_refresh()."""
+        if not self._first_refresh_done:
+            self._cubic_secure_fetch_deferred = True
+
+    def _schedule_deferred_cubic_secure_refresh(self) -> None:
+        """Refresh again once LK's rate limit allows it, to fetch the Cubic
+        Secure data the first refresh couldn't."""
+        delay = max(
+            rate_limit_cooldown_remaining(),
+            DEFERRED_CUBIC_SECURE_REFRESH_MIN_DELAY_SECONDS,
+        )
+        _LOGGER.info(
+            "Could not fetch all Cubic Secure data during setup; "
+            "fetching it again in %.0f seconds",
+            delay,
+        )
+
+        async def _refresh(_now: datetime) -> None:
+            self._deferred_cubic_secure_refresh_unsub = None
+            await self.async_request_refresh()
+
+        self._deferred_cubic_secure_refresh_unsub = async_call_later(
+            self.hass, delay, _refresh
+        )
 
     def _register_failure(self) -> None:
         """Count one failed update toward _consecutive_failures, and
@@ -1333,6 +1391,7 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
         # _force_bypass_device_ids' own comment for why.
         forced_device_ids = self._force_bypass_device_ids
         self._force_bypass_device_ids = set()
+        cubic_secure_max_wait = self._cubic_secure_max_wait()
 
         try:
             # Get credentials from config entry
@@ -1522,9 +1581,10 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
 
                         # Try to get cubic measurements but don't fail if not available
                         try:
-                            await lk_inst.get_cubic_secure_measurement(
-                                device_identity
-                            )
+                            if not await lk_inst.get_cubic_secure_measurement(
+                                device_identity, max_wait=cubic_secure_max_wait
+                            ):
+                                self._defer_cubic_secure_fetch_past_setup()
 
                             if lk_inst.cubic_secure_measurement is not None:
                                 if self._should_bypass_cache(
@@ -1538,7 +1598,9 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
                                         "Cubic secure measurement is stale or a fresh fetch was requested, force update"
                                     )
                                     if not await lk_inst.get_cubic_secure_measurement(
-                                        device_identity, force_update=True
+                                        device_identity,
+                                        force_update=True,
+                                        max_wait=cubic_secure_max_wait,
                                     ):
                                         _LOGGER.error(
                                             "Failed to get cubic secure measurement, abort update"
@@ -1551,7 +1613,7 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
                                 "last_measurement"
                             ] = lk_inst.cubic_secure_measurement
                             if not await lk_inst.get_cubic_secure_configuration(
-                                device_identity
+                                device_identity, max_wait=cubic_secure_max_wait
                             ):
                                 _LOGGER.error(
                                     "Failed to get cubic secure configuration, abort update"
@@ -1574,7 +1636,9 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
                                         lk_inst.cubic_secure_configuration
                                     )
                                     if not await lk_inst.get_cubic_secure_configuration(
-                                        device_identity, force_update=True
+                                        device_identity,
+                                        force_update=True,
+                                        max_wait=cubic_secure_max_wait,
                                     ):
                                         _LOGGER.error(
                                             "Failed to get cubic secure configuration, abort update"
@@ -1607,6 +1671,7 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
                                 dt_util.utcnow(),
                             )
                         except Exception as err:
+                            self._defer_cubic_secure_fetch_past_setup()
                             # Sensors index these keys directly, so they
                             # must exist even on failure; reuse this
                             # device's last known values if we have them.

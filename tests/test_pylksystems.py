@@ -1287,3 +1287,48 @@ class TestPerCallMaxWait:
         assert data == {"flow": 1.0}
         mock_sleep.assert_awaited_once()
         assert mock_sleep.await_args.args[0] == pytest.approx(50.0, abs=1.0)
+
+
+class TestCubicSecureFetchMaxWait:
+    """The Cubic Secure getters hand a caller's `max_wait` budget through to
+    the request layer, so the integration's setup can refuse to sit out a
+    long cooldown on them."""
+
+    @pytest.mark.parametrize(
+        ("method", "endpoint"),
+        [
+            (
+                "get_cubic_secure_measurement",
+                "service/cubic/secure/cubic-1/measurement/0",
+            ),
+            (
+                "get_cubic_secure_configuration",
+                "service/cubic/secure/cubic-1/configuration/0",
+            ),
+        ],
+    )
+    async def test_gives_up_within_its_budget_during_a_cooldown(
+        self, manager, rate_limit_cooldowns, method, endpoint
+    ):
+        pylksystems._record_rate_limited(endpoint, 0.4)
+
+        with aioresponses():
+            async with manager:
+                fetched = await getattr(manager, method)("cubic-1", max_wait=0.05)
+
+        assert fetched is False
+
+
+class TestRateLimitCooldownRemaining:
+    """How long until every endpoint's shared cooldown has run out."""
+
+    def test_is_zero_without_any_cooldown(self, rate_limit_cooldowns):
+        assert pylksystems.rate_limit_cooldown_remaining() == 0
+
+    def test_is_the_longest_cooldown_of_any_endpoint(self, rate_limit_cooldowns):
+        pylksystems._record_rate_limited("service/a", 10)
+        pylksystems._record_rate_limited("service/b", 50)
+
+        assert pylksystems.rate_limit_cooldown_remaining() == pytest.approx(
+            50, abs=1
+        )

@@ -96,6 +96,17 @@ LEAK_DETECTION_EXPIRY_MAX_RETRY_SECONDS: Final = 180
 # trusted for this window; past it, the cloud is trusted again.
 LEAK_DETECTION_LOCAL_WRITE_GRACE_SECONDS: Final = 60
 
+# How long each Cubic Secure request may wait out LK's rate limit during the
+# integration's first refresh. LK's cooldowns run up to about two minutes
+# (seen live), and waiting one out there holds the whole config entry in
+# setup with no entities; what this skips is fetched again shortly after
+# setup instead.
+SETUP_CUBIC_SECURE_MAX_WAIT_SECONDS: Final = 8
+
+# Earliest a Cubic Secure fetch skipped during setup is retried. Later
+# still if LK's cooldown has longer left to run than this.
+DEFERRED_CUBIC_SECURE_REFRESH_MIN_DELAY_SECONDS: Final = 30
+
 # The device's own tempAmbient reading runs hot because the device
 # generates heat itself; LK confirmed the app subtracts a fixed 5
 # degrees from the raw value to better reflect actual room temperature,
