@@ -200,7 +200,7 @@ async def async_setup_entry(
                     LKNextUpdateDueSensor(coordinator, device_identity)
                 )
 
-                async_add_entities(cubic_entities, True)
+                async_add_entities(cubic_entities)
 
             if device_title.get("deviceType") == "cubicdetector":
                 device_identity = device_title.get("identity")
@@ -224,7 +224,7 @@ async def async_setup_entry(
                     for description in LK_CUBICDETECTOR_CONFIG_SENSORS.values()
                 )
 
-                async_add_entities(detector_entities, True)
+                async_add_entities(detector_entities)
 
             # Collect all hubs
             if device_title.get("deviceType") == "arc-hub":

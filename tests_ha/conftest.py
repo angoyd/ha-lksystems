@@ -156,6 +156,13 @@ class FakeLKSystemsManager:
         # honoring a long Retry-After from LK's own rate limiter, which
         # can take tens of seconds on a real device (confirmed live).
         self.get_cubic_secure_configuration_delay: float = 0
+        # Simulates LK rate-limiting the Cubic Secure endpoints for this
+        # many seconds: like pylksystems' own request layer, a call waits
+        # out what is left of the cooldown, but never longer than its own
+        # max_wait, and fails if the cooldown is still running by then.
+        self.cubic_secure_rate_limit_seconds: float = 0
+        # The max_wait each Cubic Secure call was made with, in call order.
+        self.cubic_secure_max_waits: list[float | None] = []
         self.set_thermostat_temperature_result: dict = {
             "success": True,
             "data": {},
@@ -216,10 +223,24 @@ class FakeLKSystemsManager:
             self.hub_devices = self.hub_devices_by_hub.get(hub_id, {"devices": []})
         return self.get_hub_devices_result
 
-    async def get_cubic_secure_measurement(self, device_identity, force_update=False):
+    async def _wait_out_cubic_secure_rate_limit(self, max_wait) -> bool:
+        self.cubic_secure_max_waits.append(max_wait)
+        cooldown = self.cubic_secure_rate_limit_seconds
+        if max_wait is not None and max_wait < cooldown:
+            await asyncio.sleep(max_wait)
+            return False
+        if cooldown:
+            await asyncio.sleep(cooldown)
+        return True
+
+    async def get_cubic_secure_measurement(
+        self, device_identity, force_update=False, max_wait=None
+    ):
         self.calls.append(
             ("get_cubic_secure_measurement", device_identity, force_update)
         )
+        if not await self._wait_out_cubic_secure_rate_limit(max_wait):
+            return False
         if self.get_cubic_secure_measurement_result:
             self.cubic_secure_measurement = self.cubic_measurements_by_device.get(
                 device_identity, self.cubic_measurement_data
@@ -227,13 +248,15 @@ class FakeLKSystemsManager:
         return self.get_cubic_secure_measurement_result
 
     async def get_cubic_secure_configuration(
-        self, device_identity, force_update=False
+        self, device_identity, force_update=False, max_wait=None
     ):
         if self.get_cubic_secure_configuration_delay:
             await asyncio.sleep(self.get_cubic_secure_configuration_delay)
         self.calls.append(
             ("get_cubic_secure_configuration", device_identity, force_update)
         )
+        if not await self._wait_out_cubic_secure_rate_limit(max_wait):
+            return False
         if self.get_cubic_secure_configuration_result:
             if (
                 not force_update
