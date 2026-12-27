@@ -264,7 +264,7 @@ class LkZoneInfo(TypedDict):
 
 # Global token storage (persists between coordinator updates)
 TOKEN_STORAGE = {
-    # Structure: entry_id -> {"jwt": jwt_token, "refresh": refresh_token, "expiry": timestamp}
+    # Structure: entry_id -> {"jwt": jwt_token, "refresh": refresh_token, "userid": user_id}
 }
 
 
@@ -566,6 +566,30 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
             _LOGGER.error("Error during forced device update: %s", ex)
             return False
 
+    async def _restore_session_or_login(self, lk_inst: LKSystemsManager) -> bool:
+        """Authenticate lk_inst from this entry's stored session if its
+        token is still valid, otherwise log in and store the new session.
+        Returns False if that login fails."""
+        stored_session = TOKEN_STORAGE.get(self._entry_id, {})
+        if is_token_valid(stored_session.get("jwt")):
+            _LOGGER.debug("Using existing JWT token - skipping login")
+            lk_inst.jwt_token = stored_session["jwt"]
+            lk_inst.refresh_token = stored_session.get("refresh")
+            lk_inst.userid = stored_session.get("userid")
+            return True
+
+        _LOGGER.info("No valid token, performing full login")
+        if not await lk_inst.login():
+            return False
+
+        TOKEN_STORAGE[self._entry_id] = {
+            "jwt": lk_inst.jwt_token,
+            "refresh": lk_inst.refresh_token,
+            "userid": lk_inst.userid,
+        }
+        _LOGGER.info("New tokens obtained and stored")
+        return True
+
     @asynccontextmanager
     async def _authenticated_client(self):
         """Yield a logged-in LKSystemsManager for a one-off API call,
@@ -577,21 +601,8 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
         password = self._entry.data.get(CONF_PASSWORD)
 
         async with LKSystemsManager(username, password) as lk_inst:
-            stored_tokens = TOKEN_STORAGE.get(self._entry_id, {})
-            stored_jwt = stored_tokens.get("jwt")
-
-            if stored_jwt and is_token_valid(stored_jwt):
-                lk_inst.jwt_token = stored_jwt
-                lk_inst.refresh_token = stored_tokens.get("refresh")
-            else:
-                if not await lk_inst.login():
-                    raise _LoginFailed()
-
-                TOKEN_STORAGE[self._entry_id] = {
-                    "jwt": lk_inst.jwt_token,
-                    "refresh": lk_inst.refresh_token,
-                    "expiry": dt_util.utcnow().timestamp() + 3600,
-                }
+            if not await self._restore_session_or_login(lk_inst):
+                raise _LoginFailed()
 
             yield lk_inst
 
@@ -1408,34 +1419,10 @@ class LKSystemCoordinator(DataUpdateCoordinator[LkStructureResp]):
 
             _LOGGER.debug("Using credentials for user: %s", mask_username(username))
 
-            # Check if we have stored tokens for this entry
-            stored_tokens = TOKEN_STORAGE.get(self._entry_id, {})
-            stored_jwt = stored_tokens.get("jwt")
-
             async with LKSystemsManager(username, password) as lk_inst:
-                # Set the token if we have it and it's valid
-                if stored_jwt and is_token_valid(stored_jwt):
-                    _LOGGER.info("Using existing JWT token - skipping login")
-                    lk_inst.jwt_token = stored_jwt
-                    lk_inst.refresh_token = stored_tokens.get("refresh")
-                    lk_inst.userid = stored_tokens.get("userid")
-                else:
-                    _LOGGER.info("No valid token, performing full login")
-                    if not await lk_inst.login():
-                        _LOGGER.error("Login failed")
-                        raise UpdateFailed(
-                            "Login failed, possibly transient - will retry"
-                        )
-
-                    # Store the new tokens
-                    TOKEN_STORAGE[self._entry_id] = {
-                        "jwt": lk_inst.jwt_token,
-                        "refresh": lk_inst.refresh_token,
-                        "expiry": dt_util.utcnow().timestamp()
-                        + 3600,  # Assume 1 hour validity
-                        "userid": lk_inst.userid,
-                    }
-                    _LOGGER.info("New tokens obtained and stored")
+                if not await self._restore_session_or_login(lk_inst):
+                    _LOGGER.error("Login failed")
+                    raise UpdateFailed("Login failed, possibly transient - will retry")
 
                 # Step 2: Get user structure with device information
                 if not await lk_inst.get_user_structure():

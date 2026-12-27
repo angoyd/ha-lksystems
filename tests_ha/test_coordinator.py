@@ -340,6 +340,37 @@ class TestAsyncUpdateData:
         assert TOKEN_STORAGE[entry.entry_id]["jwt"] == "fake-jwt-token"
 
 
+class TestUserIdSurvivesTokenReuse:
+    """Every poll addresses the account by its user id, so a session that
+    skips login by reusing a stored token must get the user id with it -
+    whichever kind of session did the login."""
+
+    async def test_poll_reuses_user_id_from_a_one_off_login(self, hass, fake_manager):
+        coordinator = LKSystemCoordinator(hass, _make_entry(hass))
+        fake_manager.login_jwt_token = _make_token(3600)
+
+        with _patch_manager(fake_manager):
+            async with coordinator._authenticated_client():
+                pass
+            fake_manager.forget_session()
+            await coordinator._async_update_data()
+
+        assert fake_manager.calls.count(("login",)) == 1
+        assert fake_manager.userid == "fake-user-id"
+
+    async def test_one_off_client_reuses_user_id_from_a_poll(self, hass, fake_manager):
+        coordinator = LKSystemCoordinator(hass, _make_entry(hass))
+        fake_manager.login_jwt_token = _make_token(3600)
+
+        with _patch_manager(fake_manager):
+            await coordinator._async_update_data()
+            fake_manager.forget_session()
+            async with coordinator._authenticated_client() as client:
+                assert client.userid == "fake-user-id"
+
+        assert fake_manager.calls.count(("login",)) == 1
+
+
 class TestRepairIssues:
     """A failed update should surface as a repair issue instead of only a
     log line - auth failures immediately (HA's own reauth flow already
@@ -1815,7 +1846,7 @@ class TestSetThermostatTemperature:
         TOKEN_STORAGE[entry.entry_id] = {
             "jwt": _make_token(3600),
             "refresh": "stored-refresh-token",
-            "expiry": dt_util.utcnow().timestamp() + 3600,
+            "userid": "stored-user",
         }
 
         with _patch_manager(fake_manager):
