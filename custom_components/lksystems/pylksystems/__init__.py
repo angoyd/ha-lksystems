@@ -19,6 +19,8 @@ _LOGGER = logging.getLogger(__name__)
 # Header names (case-insensitive) whose values must never be logged verbatim.
 _SENSITIVE_HEADERS = {"authorization", "ocp-apim-subscription-key"}
 _REDACTED = "***REDACTED***"
+_JWT_PATTERN = r"eyJ[\w-]+\.[\w-]+\.[\w-]*"
+_MAX_LOGGED_BODY_LENGTH = 500
 
 
 def _redact_headers(headers: dict) -> dict:
@@ -29,6 +31,34 @@ def _redact_headers(headers: dict) -> dict:
         key: _REDACTED if key.lower() in _SENSITIVE_HEADERS else value
         for key, value in headers.items()
     }
+
+
+def _redact_secrets(text: str, secrets: list[str]) -> str:
+    """Return text with every secret, as is or JSON-escaped, and JWT replaced."""
+    spellings = {
+        spelling
+        for secret in secrets
+        if secret
+        for spelling in (secret, json.dumps(secret, ensure_ascii=False)[1:-1])
+    }
+    # Longest first, so a secret containing another is matched whole.
+    patterns = [re.escape(s) for s in sorted(spellings, key=len, reverse=True)]
+    return re.sub(
+        "|".join([*patterns, _JWT_PATTERN]), _REDACTED, text, flags=re.IGNORECASE
+    )
+
+
+def _loggable_body(body: str, secrets: list[str]) -> str:
+    """Return a response body as one short line, without secrets."""
+    try:
+        # A JSON encoder may escape any character of a secret, so settle on
+        # one known encoding before searching for it.
+        body = json.dumps(json.loads(body), ensure_ascii=False)
+    except ValueError:
+        pass
+    return " ".join(_redact_secrets(body, secrets).split())[:_MAX_LOGGED_BODY_LENGTH]
+
+
 # aiohttp defaults to a 300s total timeout when none is set. That lets one
 # slow/unresponsive LK API call stall an entire coordinator update for up to
 # 5 minutes before it even fails - fail fast instead.
@@ -456,6 +486,18 @@ class LKSystemsManager:
             max_wait=max_wait,
         )
 
+    async def _login_rejection_reason(self, response) -> str:
+        """Return what LK Systems said about a rejected login, safe to log.
+
+        Never raises: the status alone decides that the login was rejected,
+        whether or not the explanation can be read.
+        """
+        try:
+            body = await response.text(errors="replace")
+        except (ClientError, asyncio.TimeoutError):
+            return "could not be read"
+        return _loggable_body(body, [self.username, self.password]) or "none given"
+
     async def login(self):
         """Login to LK systems and get userId"""
         endpoint = "auth/auth/login"
@@ -466,8 +508,8 @@ class LKSystemsManager:
             async with self.session.post(
                 self.BASE_URL + endpoint, json=payload, headers=headers
             ) as response:
-                data = await response.json()
                 if response.status == 200:
+                    data = await response.json()
                     self.jwt_token = data.get("accessToken")
                     self.refresh_token = data.get("refreshToken")
 
@@ -488,7 +530,9 @@ class LKSystemsManager:
 
                 if response.status == 401:
                     _LOGGER.error(
-                        "Unauthorized: Check your LK Systems authentication credentials"
+                        "Unauthorized: Check your LK Systems authentication "
+                        "credentials. LK Systems' reason: %s",
+                        await self._login_rejection_reason(response),
                     )
                     raise InvalidAuth("LK Systems rejected the provided credentials")
 

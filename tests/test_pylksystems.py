@@ -167,6 +167,89 @@ class TestLogin:
         assert "#17" in caplog.text
 
 
+class TestLoginRejectionReason:
+    """LK Systems' API spec documents no error response for login, so a
+    rejection's body can't be assumed to be JSON, or to be free of the
+    credentials that were just sent."""
+
+    async def _rejected_login_log(self, manager, caplog, **response):
+        with aioresponses() as m:
+            m.post(BASE_URL + "auth/auth/login", status=401, **response)
+            async with manager:
+                with pytest.raises(pylksystems.InvalidAuth):
+                    await manager.login()
+        return caplog.text
+
+    async def test_json_reason_is_logged(self, manager, caplog):
+        log = await self._rejected_login_log(
+            manager, caplog, payload={"title": "Account locked"}
+        )
+
+        assert "Account locked" in log
+
+    async def test_non_json_reason_is_logged(self, manager, caplog):
+        log = await self._rejected_login_log(
+            manager, caplog, body="Account locked", content_type="text/plain"
+        )
+
+        assert "Account locked" in log
+
+    async def test_empty_body_is_still_a_rejection(self, manager, caplog):
+        log = await self._rejected_login_log(manager, caplog, body="")
+
+        assert "Unauthorized" in log
+
+    async def test_unreadable_body_is_still_a_rejection(self, manager, caplog):
+        with patch(
+            "aiohttp.ClientResponse.text", side_effect=ClientConnectionError()
+        ):
+            log = await self._rejected_login_log(manager, caplog, body="")
+
+        assert "Unauthorized" in log
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "No match for USER+lk@Example.com / hunter+\"2\\",
+            # The same credentials, as a JSON encoder may escape them.
+            '{"detail": "user\\u002Blk@example.com hunter\\u002B\\u00222\\u005C"}',
+        ],
+    )
+    async def test_credentials_are_redacted(self, caplog, body):
+        manager = pylksystems.LKSystemsManager("user+lk@example.com", 'hunter+"2\\')
+
+        log = await self._rejected_login_log(manager, caplog, body=body)
+
+        assert "example.com" not in log.lower()
+        assert "hunter" not in log
+        assert pylksystems._REDACTED in log
+
+    async def test_tokens_are_redacted(self, manager, caplog):
+        log = await self._rejected_login_log(
+            manager, caplog, body="Revoked: eyJhbGciOi.eyJzdWIi.c2lnbmF0dXJl"
+        )
+
+        assert "Revoked" in log
+        assert "eyJ" not in log
+
+    async def test_long_body_is_truncated(self, manager, caplog):
+        log = await self._rejected_login_log(manager, caplog, body="x" * 10_000)
+
+        assert len(log) < 1_000
+
+    async def test_non_json_rate_limit_still_raises_rate_limited(self, manager):
+        with aioresponses() as m:
+            m.post(
+                BASE_URL + "auth/auth/login",
+                body="Too many requests",
+                content_type="text/plain",
+                status=429,
+            )
+            async with manager:
+                with pytest.raises(pylksystems.RateLimited):
+                    await manager.login()
+
+
 class TestGetUserStructure:
     async def test_success_keeps_full_list_of_realestates(self, manager):
         manager.userid = "user-123"
