@@ -82,10 +82,9 @@ class FakeLKSystemsManager:
         self.username = username
         self.password = password
 
-        self.jwt_token = None
-        self.refresh_token = None
-        self.userid = None
+        self.forget_session()
         self.last_rate_limit_retry_after: float | None = None
+        self.login_jwt_token = "fake-jwt-token"
 
         self.user_structure: list[dict] = []
         self.device_measurements: dict = {}
@@ -184,6 +183,12 @@ class FakeLKSystemsManager:
     async def __aexit__(self, exc_type, exc_value, traceback):
         return None
 
+    def forget_session(self):
+        """Blank what login() sets, as on a newly constructed client."""
+        self.jwt_token = None
+        self.refresh_token = None
+        self.userid = None
+
     async def login(self):
         self.calls.append(("login",))
         if self.login_raises_invalid_auth:
@@ -191,7 +196,7 @@ class FakeLKSystemsManager:
         if self.login_raises_rate_limited:
             raise RateLimited("LK Systems rate-limited the login request")
         if self.login_result:
-            self.jwt_token = "fake-jwt-token"
+            self.jwt_token = self.login_jwt_token
             self.refresh_token = "fake-refresh-token"
             self.userid = "fake-user-id"
         return self.login_result
